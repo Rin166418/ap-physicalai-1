@@ -8,6 +8,7 @@
 
 import argparse
 import json
+import math
 import os
 import time
 from datetime import datetime
@@ -29,6 +30,8 @@ from config import ENV_NAME, build_runner_cfg
 
 jax.config.update("jax_default_matmul_precision", "highest")
 
+REWARD_COMPONENTS = ("gripper_box", "box_target", "robot_target_qpos")
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Обучение PandaPickCube (RSL-RL PPO)")
@@ -46,7 +49,25 @@ def parse_args() -> argparse.Namespace:
                         help="Интервал сохранения чекпоинтов (default: 50)")
     parser.add_argument("--seed", type=int, default=1,
                         help="Random seed (default: 1)")
-    return parser.parse_args()
+    parser.add_argument("--learning_rate", type=float,
+                        help="Скорость обучения PPO")
+    for component in REWARD_COMPONENTS:
+        parser.add_argument(f"--{component}", type=float,
+                            help=f"Вес компоненты награды {component}")
+    args = parser.parse_args()
+    for name in ("num_envs", "max_iters", "save_interval"):
+        value = getattr(args, name)
+        if value is not None and value <= 0:
+            parser.error(f"--{name} должен быть положительным числом")
+    if args.learning_rate is not None and (
+        not math.isfinite(args.learning_rate) or args.learning_rate <= 0
+    ):
+        parser.error("--learning_rate должен быть конечным положительным числом")
+    for component in REWARD_COMPONENTS:
+        weight = getattr(args, component)
+        if weight is not None and not math.isfinite(weight):
+            parser.error(f"--{component} должен быть конечным числом")
+    return args
 
 
 def resolve_log_dir(args) -> str:
@@ -69,7 +90,7 @@ def main():
     args = parse_args()
 
     device = default_torch_device(args.device)
-    num_envs = default_num_envs(args.num_envs)
+    num_envs = default_num_envs(args.num_envs, device)
     device_rank = rslrl_brax_wrapper_jax_device_rank(device)
 
     log_dir = resolve_log_dir(args)
@@ -83,6 +104,11 @@ def main():
 
     env_cfg = registry.get_default_config(ENV_NAME)
     apply_mjx_overrides_to_playground_cfg(env_cfg)
+    reward_scales = env_cfg.reward_config.scales
+    for component in REWARD_COMPONENTS:
+        weight = getattr(args, component)
+        if weight is not None:
+            reward_scales[component] = weight
     raw_env = registry.load(ENV_NAME, config=env_cfg)
 
     brax_env = wrapper_torch.RSLRLBraxWrapper(
@@ -101,11 +127,17 @@ def main():
     cfg_dict["seed"] = args.seed
     cfg_dict["max_iterations"] = args.max_iters
     cfg_dict["save_interval"] = args.save_interval
+    if args.learning_rate is not None:
+        cfg_dict["algorithm"]["learning_rate"] = args.learning_rate
 
     # Сохраняем конфиг до создания runner'а (construct_algorithm делает pop на actor/critic)
     config_path = os.path.join(log_dir, "config.json")
     with open(config_path, "w") as f:
-        json.dump(cfg_dict, f, indent=2, default=str)
+        json.dump({
+            **cfg_dict,
+            "num_envs": num_envs,
+            "reward_scales": reward_scales.to_dict(),
+        }, f, indent=2, default=str)
     print(f"Конфиг сохранён: {config_path}")
 
     runner = OnPolicyRunner(brax_env, cfg_dict, log_dir, device=device)

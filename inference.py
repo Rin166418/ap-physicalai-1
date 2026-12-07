@@ -7,6 +7,7 @@
 """
 
 import argparse
+import json
 import os
 
 from device_utils import (
@@ -52,7 +53,16 @@ def parse_args() -> argparse.Namespace:
                         help="Стандартное отклонение гауссовского шума, "
                              "добавляемого к наблюдениям на каждом шаге "
                              "(имитация шума сенсоров; по умолчанию 0.0 — без шума)")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.episodes <= 0:
+        parser.error("--episodes должен быть положительным числом")
+    if not np.isfinite(args.obs_noise) or args.obs_noise < 0:
+        parser.error("--obs_noise должен быть конечным неотрицательным числом")
+    for name in ("cube_x", "cube_y"):
+        value = getattr(args, name)
+        if value is not None and not np.isfinite(value):
+            parser.error(f"--{name} должен быть конечным числом")
+    return args
 
 
 # Порог по z-координате куба: если в течение эпизода куб поднялся выше,
@@ -91,6 +101,17 @@ def _target_pos(state) -> np.ndarray:
 
 def _pos_err(state) -> float:
     return float(np.linalg.norm(_target_pos(state) - _box_pos(state)))
+
+
+def load_reward_scales(checkpoint_path: str) -> dict:
+    """Читает веса награды запуска рядом с чекпоинтом."""
+    config_path = os.path.join(os.path.dirname(checkpoint_path), "config.json")
+    try:
+        with open(config_path, encoding="utf-8") as config_file:
+            config = json.load(config_file)
+    except FileNotFoundError:
+        return {}
+    return config.get("reward_scales", {})
 
 
 def build_runner(checkpoint_path: str, device: str) -> OnPolicyRunner:
@@ -311,6 +332,9 @@ def main():
 
     env_cfg = registry.get_default_config(ENV_NAME)
     apply_mjx_overrides_to_playground_cfg(env_cfg)
+    reward_scales = load_reward_scales(args.checkpoint)
+    for component, weight in reward_scales.items():
+        env_cfg.reward_config.scales[component] = weight
     env = registry.load(ENV_NAME, config=env_cfg)
     is_dict_obs = isinstance(env.observation_size, dict)
 

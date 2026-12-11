@@ -9,6 +9,7 @@
 import argparse
 import json
 import os
+import time
 
 from device_utils import (
     apply_mjx_overrides_to_playground_cfg,
@@ -38,9 +39,11 @@ def parse_args() -> argparse.Namespace:
                         help="Путь к чекпоинту model_N.pt")
     parser.add_argument("--device", type=str, default=None,
                         help="Устройство PyTorch (по умолчанию: лучший доступный cuda/mps/cpu)")
-    parser.add_argument("--record", type=str, default=None,
-                        help="Путь для сохранения видео (mp4). "
-                             "По умолчанию сохраняется рядом с чекпоинтом.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--record", type=str, default=None,
+                      help="Путь для сохранения видео (mp4)")
+    mode.add_argument("--headless", action="store_true",
+                      help="Оценить политику без окна и записи видео")
     parser.add_argument("--episodes", type=int, default=5,
                         help="Количество эпизодов (default: 5)")
     parser.add_argument("--seed", type=int, default=42,
@@ -275,10 +278,9 @@ def run_interactive(env, policy, args, env_cfg, is_dict_obs):
               f"средняя награда {mean_reward:.2f}")
 
 
-def run_record(env, policy, args, env_cfg, is_dict_obs, record_path: str):
-    """Запись видео в mp4 через imageio."""
-    import imageio.v3 as iio
-
+def run_evaluation(env, policy, args, env_cfg, is_dict_obs):
+    """Оценивает политику и при необходимости записывает видео."""
+    started = time.perf_counter()
     jit_reset = jax.jit(env.reset)
     jit_step = jax.jit(env.step)
 
@@ -306,19 +308,25 @@ def run_record(env, policy, args, env_cfg, is_dict_obs, record_path: str):
               f"reward = {total_reward:.2f}, захват: {grasp_mark}, "
               f"успех: {success_mark} (расстояние до цели = {final_pos_err:.3f} м, threshold = {SUCCESS_THRESHOLD:.2f} м)")
 
-        traj_subset = trajectory[::render_every]
-        frames = env.render(traj_subset, height=480, width=640)
-        all_frames.extend(frames)
+        if args.record is not None:
+            traj_subset = trajectory[::render_every]
+            frames = env.render(traj_subset, height=480, width=640)
+            all_frames.extend(frames)
 
     n = len(total_rewards)
     mean_reward = sum(total_rewards) / n
     print(f"\nИтого: захватов {grasps}/{n}, "
           f"success rate = {successes}/{n}, "
-          f"средняя награда {mean_reward:.2f}")
-    print(f"\nСохранение видео: {record_path} ({len(all_frames)} кадров, {fps:.0f} fps)")
-    os.makedirs(os.path.dirname(record_path) or ".", exist_ok=True)
-    iio.imwrite(record_path, np.stack(all_frames), fps=fps)
-    print("Готово!")
+              f"средняя награда {mean_reward:.2f}, "
+              f"время оценки {time.perf_counter() - started:.2f} с")
+
+    if args.record is not None:
+        import imageio.v3 as iio
+
+        print(f"\nСохранение видео: {args.record} ({len(all_frames)} кадров, {fps:.0f} fps)")
+        os.makedirs(os.path.dirname(args.record) or ".", exist_ok=True)
+        iio.imwrite(args.record, np.stack(all_frames), fps=fps)
+        print("Готово!")
 
 
 def main():
@@ -342,8 +350,8 @@ def main():
     print(f"Эпизодов: {args.episodes}")
     print()
 
-    if args.record is not None:
-        run_record(env, policy, args, env_cfg, is_dict_obs, args.record)
+    if args.headless or args.record is not None:
+        run_evaluation(env, policy, args, env_cfg, is_dict_obs)
     else:
         run_interactive(env, policy, args, env_cfg, is_dict_obs)
 
